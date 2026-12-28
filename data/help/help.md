@@ -366,7 +366,8 @@ shared by the GNOME and KDE apps on the computer.
 
 <!-- only: macos -->
 
-On a Mac this window is called **Settings** (in the app menu).
+On a Mac this window is called **Settings** (in the app menu), and has a
+pane for each of Machine, Display, Audio, Input and FujiNet.
 
 <!-- end -->
 
@@ -386,16 +387,19 @@ On Windows this window is called **Settings** (in the Machine menu).
 - **High Score Cart**: switch the High Score Cart on. It needs its ROM
   imported (setting `hsc`).
 
+<!-- context: prefs/Display -->
 ## Display settings
 
 - **Aspect**: *Television (4:3)* or *Square pixels* (setting `aspect`).
 - **Smooth scaling**: blend the pixels when the picture is stretched
   (setting `smooth`).
 
+<!-- context: prefs/Audio -->
 ## Audio settings
 
 - **Volume**: the output level, 0 to 100 (setting `volume`).
 
+<!-- context: prefs/FujiNet -->
 ## Host settings
 
 - **Enable FujiNet**: run the built-in FujiNet (setting `enable_fujinet`).

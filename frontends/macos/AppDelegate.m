@@ -11,6 +11,7 @@
 #import "KeyForward.h"
 #import "controllers/ControllersWindow.h"
 #import "debugger/DebuggerWindow.h"
+#import "SettingsWindow.h"
 #import "help/HelpWindow.h"
 
 #include <stdlib.h>
@@ -23,7 +24,6 @@
 #define TOAST_SECONDS 3.0
 
 /* Gamepad rows in Settings' Input group (the Controllers window has the same). */
-#define MAX_SETTINGS_PADS 4
 
 @class A7800AppDelegate;
 
@@ -39,10 +39,6 @@
 - (void)runSysaction:(int)sa;
 - (void)loadMedia:(NSString *)path;
 - (void)flipSwitch:(int)sw;
-- (void)refreshPadList;
-- (void)fitSettings;
-- (void)resetControls:(id)sender;
-- (void)openControllers:(id)sender;
 @end
 
 @implementation A7800ContentView
@@ -118,22 +114,11 @@
     unsigned _toastGeneration;
     NSUInteger _toastSerial;
 
-    NSMenuItem *_aspectItem;
+    NSMenuItem *_aspectItem, *_smoothItem;
     NSMenuItem *_leftDiffItem, *_rightDiffItem;
 
-    NSWindow *_settingsWindow;
-    NSTextField *_externalField;
-    BOOL _sessionDirty;
-    NSPopUpButton *_aspectPopup;
-    NSTextField *_padName[MAX_SETTINGS_PADS];      /* the Input group's gamepad rows */
-    NSPopUpButton *_padAssign[MAX_SETTINGS_PADS];
-    NSGridView *_settingsGrid;
-    NSInteger _padRowBase;                         /* the grid row of the first gamepad row */
-    NSPopUpButton *_portPopup[2];
-    NSPopUpButton *_biosPopup[2];   /* the NTSC console's, the PAL console's */
-    NSButton *_hscBox;
-    NSTimer *_settingsTimer;
-    unsigned _padGeneration;
+    A7800SettingsWindow *_settings;
+    BOOL _terminating;
 
     NSWindow *_logWindow;
     NSTextView *_logView;
@@ -323,6 +308,7 @@
 - (void)applicationWillTerminate:(NSNotification *)note
 {
     (void)note;
+    _terminating = YES;
     /* Close the windows while the session is alive: AppKit closes them after
      * this returns, and their resign-key / will-close handlers use it. */
     _window.delegate = nil;
@@ -414,8 +400,8 @@
     [view addItem:[NSMenuItem separatorItem]];
     _aspectItem = [self item:view title:@"TV Aspect (4:3)" action:@selector(toggleAspect:) key:@""];
     [_aspectItem setState:(a7800session_get_int(_session, "aspect", 0) == 0 ? NSControlStateValueOn : NSControlStateValueOff)];
-    NSMenuItem *sm = [self item:view title:@"Smooth Scaling" action:@selector(toggleSmooth:) key:@""];
-    [sm setState:(a7800session_get_int(_session, "smooth", 0) ? NSControlStateValueOn : NSControlStateValueOff)];
+    _smoothItem = [self item:view title:@"Smooth Scaling" action:@selector(toggleSmooth:) key:@""];
+    [_smoothItem setState:(a7800session_get_int(_session, "smooth", 0) ? NSControlStateValueOn : NSControlStateValueOff)];
     NSMenuItem *fs = [view addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"];
     [fs setKeyEquivalentModifierMask:NSEventModifierFlagControl | NSEventModifierFlagCommand];
     [viewItem setSubmenu:view];
@@ -489,7 +475,7 @@
         return;
     }
     [self showToast:[NSString stringWithFormat:@"Imported the %s. Choose it in Settings.", what]];
-    [self refreshSettings];
+    [_settings refreshMachine];
 }
 
 /* A dropped (or Finder-opened) file: a BIOS or High Score Cart ROM goes to
@@ -587,423 +573,80 @@
 - (void)toggleControllers:(id)sender { (void)sender; [A7800ControllersWindow toggleWithSession:_session]; }
 - (void)toggleDebugger:(id)sender { (void)sender; [A7800DebuggerWindow toggleForSession:_session]; }
 
-- (void)setAspect:(int)aspect
+/* The picture and the View menu follow the settings. aspect 0: a TV's
+ * proportions (the default); 1: square pixels. */
+- (void)applyDisplay
 {
-    a7800session_set_int(_session, "aspect", aspect);
-    [_display setTvAspect:aspect == 0];
-    [_aspectItem setState:(aspect == 0 ? NSControlStateValueOn : NSControlStateValueOff)];
-    if (_aspectPopup) [_aspectPopup selectItemAtIndex:aspect];
+    const BOOL tv = a7800session_get_int(_session, "aspect", 0) == 0;
+    const BOOL smooth = a7800session_get_int(_session, "smooth", 0) != 0;
+    [_display setTvAspect:tv];
+    [_display setSmooth:smooth];
+    [_aspectItem setState:(tv ? NSControlStateValueOn : NSControlStateValueOff)];
+    [_smoothItem setState:(smooth ? NSControlStateValueOn : NSControlStateValueOff)];
 }
 
 - (void)toggleAspect:(id)sender
 {
     (void)sender;
-    [self setAspect:a7800session_get_int(_session, "aspect", 0) == 0 ? 1 : 0];
+    a7800session_set_int(_session, "aspect", a7800session_get_int(_session, "aspect", 0) == 0);
+    [self applyDisplay];
+    [_settings refreshDisplay];
 }
 
 - (void)toggleSmooth:(id)sender
 {
-    NSMenuItem *item = sender;
-    const BOOL on = ([item state] != NSControlStateValueOn);
-    [item setState:(on ? NSControlStateValueOn : NSControlStateValueOff)];
-    [_display setSmooth:on];
-    a7800session_set_int(_session, "smooth", on ? 1 : 0);
-}
-
-/* ---- settings ----------------------------------------------------------------
- *
- * Same keys and defaults as the other frontends' Preferences, so a machine
- * configured in one comes up the same in another. The TV system and the
- * BIOS take effect at once (a new console); controllers, the analog stick,
- * the High Score Cart, the picture and the volume apply live; the host
- * options restart the session when the window closes.
- */
-
-- (NSTextField *)sectionLabel:(NSString *)title
-{
-    NSTextField *label = [NSTextField labelWithString:title];
-    label.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
-    return label;
-}
-
-- (NSTextField *)note:(NSString *)text
-{
-    NSTextField *n = [NSTextField labelWithString:text];
-    n.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    n.textColor = NSColor.secondaryLabelColor;
-    return n;
-}
-
-- (NSPopUpButton *)popUpForKey:(const char *)key fallback:(int)def names:(const char *(*)(int))names
-{
-    NSPopUpButton *popup = [[NSPopUpButton alloc] init];
-    for (int i = 0; names(i); i++) [popup addItemWithTitle:[NSString stringWithUTF8String:names(i)]];
-    NSInteger current = a7800session_get_int(_session, key, def);
-    if (current < 0 || current >= (NSInteger)popup.numberOfItems) current = def;
-    [popup selectItemAtIndex:current];
-    popup.identifier = @(key);
-    popup.target = self;
-    popup.action = @selector(settingChanged:);
-    return popup;
-}
-
-- (NSButton *)checkBoxForKey:(const char *)key title:(NSString *)title fallback:(int)def
-{
-    NSButton *box = [NSButton checkboxWithTitle:title target:self action:@selector(settingChanged:)];
-    box.state = a7800session_get_int(_session, key, def) ? NSControlStateValueOn : NSControlStateValueOff;
-    box.identifier = @(key);
-    return box;
-}
-
-/* A controller port: Auto says what it resolved to for the running game. */
-- (void)refreshPortTitles
-{
-    for (int port = 0; port < 2; port++) {
-        if (!_portPopup[port]) continue;
-        const char *now = a7800_ctrl_type_name(a7800session_port_detected(_session, port));
-        NSString *title = [NSString stringWithFormat:@"Auto (now: %s)", now ? now : "?"];
-        NSMenuItem *autoItem = [_portPopup[port] itemAtIndex:A7800_CTRL_AUTO];
-        if (![autoItem.title isEqualToString:title]) autoItem.title = title;
-    }
-}
-
-/* A console's BIOS: None, or one of MAME's for that console, each usable
- * once imported. The item tags are the session's BIOS indices. */
-- (void)fillBiosPopup:(NSPopUpButton *)popup region:(int)region
-{
-    [popup removeAllItems];
-    [popup addItemWithTitle:@"None (the cartridge starts directly)"];
-    popup.lastItem.tag = -1;
-    for (int i = 0; i < a7800session_bios_count(); i++) {
-        const a7800_bios_info *b = a7800session_bios_info(i);
-        if (!b || b->region != region) continue;
-        const BOOL have = a7800session_bios_available(_session, i) != 0;
-        [popup addItemWithTitle:(have ? [NSString stringWithUTF8String:b->desc]
-                                      : [NSString stringWithFormat:@"%s (not imported)", b->desc])];
-        popup.lastItem.tag = i;
-        popup.lastItem.enabled = have;
-    }
-    if (![popup selectItemWithTag:a7800session_bios(_session, region)]) [popup selectItemAtIndex:0];
-}
-
-- (NSPopUpButton *)biosPopupForRegion:(int)region
-{
-    NSPopUpButton *popup = [[NSPopUpButton alloc] init];
-    /* the not-yet-imported entries stay greyed out */
-    popup.autoenablesItems = NO;
-    popup.identifier = region == A7800_REGION_PAL ? @"bios_pal" : @"bios_ntsc";
-    popup.target = self;
-    popup.action = @selector(settingChanged:);
-    [self fillBiosPopup:popup region:region];
-    return popup;
-}
-
-/* What another window (an import, the controllers panel) may have changed. */
-- (void)refreshSettings
-{
-    if (!_settingsWindow) return;
-    [self fillBiosPopup:_biosPopup[0] region:A7800_REGION_NTSC];
-    [self fillBiosPopup:_biosPopup[1] region:A7800_REGION_PAL];
-    _hscBox.enabled = a7800session_hsc_available(_session) != 0;
-    _hscBox.state = a7800session_hsc(_session) ? NSControlStateValueOn : NSControlStateValueOff;
-    for (int port = 0; port < 2; port++)
-        [_portPopup[port] selectItemAtIndex:a7800session_port_type(_session, port)];
-    [self refreshPortTitles];
-}
-
-/* The Input group's gamepad rows: one per connected pad (up to four), its name and
- * the player it is set to. Rows with no pad are hidden; the first says so. */
-- (void)refreshPadList
-{
-    const int count = a7800session_gamepad_count(_session);
-    _padGeneration = a7800session_gamepad_generation(_session);
-    for (int row = 0; row < MAX_SETTINGS_PADS; row++) {
-        const BOOL shown = row < count;
-        char name[128];
-        name[0] = '\0';
-        if (shown) a7800session_gamepad_name(_session, row, name, sizeof name);
-        const int eff = shown ? a7800session_gamepad_effective_port(_session, row) : -1;
-        NSString *text;
-        if (!shown) text = row == 0 ? @"(no gamepads connected)" : @"";
-        else if (eff >= 0) text = [NSString stringWithFormat:@"%s  [player %d]", name, eff + 1];
-        else text = [NSString stringWithFormat:@"%s  [unused]", name];
-        _padName[row].stringValue = text;
-        _padAssign[row].hidden = !shown;
-        if (shown) {
-            const int assign = a7800session_gamepad_assignment(_session, row);
-            [_padAssign[row] selectItemAtIndex:(assign < 0 || assign >= A7800_PORTS ? 0 : assign + 1)];
-        }
-        if (_settingsGrid) [_settingsGrid rowAtIndex:_padRowBase + row].hidden = !shown && row > 0;
-    }
-    [self fitSettings];
-}
-
-/* The window follows its content when gamepad rows come and go. */
-- (void)fitSettings
-{
-    if (!_settingsWindow || !_settingsWindow.contentView) return;
-    const NSSize fit = _settingsWindow.contentView.fittingSize;
-    if (fit.width > 0 && fit.height > 0) [_settingsWindow setContentSize:fit];
-}
-
-- (void)padAssignChanged:(NSPopUpButton *)sender
-{
-    a7800session_gamepad_assign(_session, (int)sender.tag, (int)sender.indexOfSelectedItem - 1);
-    [self refreshPadList];
-    [A7800ControllersWindow refresh];
-}
-
-/* Reset Controls: the default keys and gamepad buttons, every gamepad back on Automatic. */
-- (void)resetControls:(id)sender
-{
     (void)sender;
-    a7800session_bindings_reset(_session);
-    for (int idx = 0, n = a7800session_gamepad_count(_session); idx < n; idx++)
-        a7800session_gamepad_assign(_session, idx, -1);
-    [self refreshPadList];
-    [A7800ControllersWindow refresh];
+    a7800session_set_int(_session, "smooth", a7800session_get_int(_session, "smooth", 0) == 0);
+    [self applyDisplay];
+    [_settings refreshDisplay];
 }
 
-- (void)openControllers:(id)sender
-{
-    (void)sender;
-    [A7800ControllersWindow showWithSession:_session];
-}
-
-- (void)volumeChanged:(NSSlider *)sender
-{
-    a7800session_set_volume(_session, (int)sender.integerValue);
-}
-
-- (void)aspectChanged:(NSPopUpButton *)sender
-{
-    [self setAspect:(int)sender.indexOfSelectedItem];
-}
-
-- (void)settingChanged:(id)sender
-{
-    NSControl *control = sender;
-    const char *key = [control.identifier UTF8String];
-    int value;
-
-    if (!strcmp(key, "bios_ntsc") || !strcmp(key, "bios_pal")) {
-        const NSInteger tag = ((NSPopUpButton *)control).selectedItem.tag;
-        a7800session_set_bios(_session, key[5] == 'p' ? A7800_REGION_PAL : A7800_REGION_NTSC, (int)tag);
-        [self updateTitle];
-        return;
-    }
-    if ([control isKindOfClass:[NSPopUpButton class]])
-        value = (int)((NSPopUpButton *)control).indexOfSelectedItem;
-    else
-        value = ((NSButton *)control).state == NSControlStateValueOn ? 1 : 0;
-
-    if (!strcmp(key, "port0_type") || !strcmp(key, "port1_type")) {
-        a7800session_set_port_type(_session, key[4] == '1', value);
-        return;
-    }
-    if (!strcmp(key, "region")) {
-        a7800session_set_region(_session, value);
-        [self updateTitle];
-        return;
-    }
-    if (!strcmp(key, "hsc")) {
-        a7800session_set_hsc(_session, value);
-        return;
-    }
-    if (!strcmp(key, "analog_joystick")) {
-        a7800session_set_analog(_session, value);
-        return;
-    }
-    a7800session_set_int(_session, key, value);
-    if (!strcmp(key, "fujinet_external"))
-        _externalField.enabled = value != 0;
-    _sessionDirty = YES;
-}
-
-/* The external-FujiNet address field: valid text (or none, meaning
- * 127.0.0.1:11510) is saved; anything else is shown in red and not saved. */
-- (void)externalAddrChanged:(id)sender
-{
-    NSTextField *field = sender;
-    NSString *text = [field.stringValue
-        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    char host[64];
-    int port;
-    if (a7800session_parse_hostport(text.UTF8String, host, sizeof host, &port) != 0) {
-        field.textColor = NSColor.systemRedColor;
-        return;
-    }
-    field.textColor = NSColor.controlTextColor;
-    a7800session_set_str(_session, "fujinet_external_addr", text.UTF8String);
-    _sessionDirty = YES;
-}
+/* ---- settings (SettingsWindow.m) --------------------------------------------- */
 
 - (void)showSettings:(id)sender
 {
     (void)sender;
-    if (_settingsWindow) {
-        [self refreshSettings];
-        [_settingsWindow makeKeyAndOrderFront:nil];
-        return;
+    if (!_settings) {
+        __weak A7800AppDelegate *weakSelf = self;
+        _settings = [[A7800SettingsWindow alloc] initWithSession:_session];
+        _settings.onDisplay = ^{ [weakSelf applyDisplay]; };
+        _settings.onInput = ^{ [A7800ControllersWindow refresh]; };
+        _settings.onMachine = ^{ [weakSelf updateTitle]; };
+        _settings.onControls = ^(BOOL open) { [weakSelf controls:open]; };
+        _settings.onWebUI = ^{ [weakSelf openWebUI:nil]; };
+        _settings.onRestart = ^{ [weakSelf restartSession]; };
     }
-
-    for (int row = 0; row < MAX_SETTINGS_PADS; row++) {
-        _padName[row] = [NSTextField labelWithString:@""];
-        _padName[row].lineBreakMode = NSLineBreakByTruncatingTail;
-        [_padName[row].widthAnchor constraintEqualToConstant:300].active = YES;
-        _padAssign[row] = [[NSPopUpButton alloc] init];
-        [_padAssign[row] addItemsWithTitles:@[@"Automatic", @"Player 1", @"Player 2"]];
-        _padAssign[row].tag = row;
-        _padAssign[row].target = self;
-        _padAssign[row].action = @selector(padAssignChanged:);
-    }
-
-    _aspectPopup = [[NSPopUpButton alloc] init];
-    [_aspectPopup addItemsWithTitles:@[@"4:3 TV", @"Square pixels"]];
-    [_aspectPopup selectItemAtIndex:(a7800session_get_int(_session, "aspect", 0) ? 1 : 0)];
-    _aspectPopup.target = self;
-    _aspectPopup.action = @selector(aspectChanged:);
-
-    _biosPopup[0] = [self biosPopupForRegion:A7800_REGION_NTSC];
-    _biosPopup[1] = [self biosPopupForRegion:A7800_REGION_PAL];
-    _hscBox = [self checkBoxForKey:"hsc" title:@"High Score Cart (games keep their high scores)" fallback:0];
-    _hscBox.enabled = a7800session_hsc_available(_session) != 0;
-    for (int port = 0; port < 2; port++)
-        _portPopup[port] = [self popUpForKey:(port ? "port1_type" : "port0_type")
-                                    fallback:A7800_CTRL_AUTO names:a7800_ctrl_type_name];
-    [self refreshPortTitles];
-
-    NSSlider *volume = [NSSlider sliderWithValue:a7800session_get_int(_session, "volume", 100)
-                                        minValue:0 maxValue:100 target:self action:@selector(volumeChanged:)];
-    [volume.widthAnchor constraintEqualToConstant:220].active = YES;
-
-    _externalField = [NSTextField textFieldWithString:@(a7800session_get_str(_session, "fujinet_external_addr", ""))];
-    _externalField.placeholderString = @"127.0.0.1:11510";
-    _externalField.preferredMaxLayoutWidth = 240;
-    _externalField.enabled = a7800session_get_int(_session, "fujinet_external", 0) != 0;
-    _externalField.target = self;
-    _externalField.action = @selector(externalAddrChanged:);
-    [_externalField.cell setSendsActionOnEndEditing:YES];
-
-    NSMutableArray<NSArray<NSView *> *> *rows = [NSMutableArray arrayWithArray:@[
-        @[ [self sectionLabel:@"Machine"], [self note:@"the TV system and the BIOS take effect at once (a new console)"] ],
-        @[ [NSTextField labelWithString:@"TV system"],
-           [self popUpForKey:"region" fallback:A7800_REGION_AUTO names:a7800_region_name] ],
-        @[ [NSTextField labelWithString:@"NTSC BIOS"], _biosPopup[0] ],
-        @[ [NSTextField labelWithString:@"PAL BIOS"], _biosPopup[1] ],
-        @[ [NSTextField labelWithString:@""], [self note:@"No BIOS is needed. Machine ▸ Import BIOS… adds your own."] ],
-        @[ [NSTextField labelWithString:@""], _hscBox ],
-        @[ [NSTextField labelWithString:@"Picture"], _aspectPopup ],
-        @[ [self sectionLabel:@"Input"], [self note:@"applied immediately, except Gamepads"] ],
-        @[ [NSTextField labelWithString:@"Player 1"], _portPopup[0] ],
-        @[ [NSTextField labelWithString:@"Player 2"], _portPopup[1] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_gamepad" title:@"Gamepads (applied when this window closes)" fallback:1] ],
-        @[ [NSTextField labelWithString:@""],
-           [self checkBoxForKey:"analog_joystick" title:@"Analog sticks drive the joystick" fallback:1] ],
-    ]];
-    _padRowBase = (NSInteger)rows.count;
-    for (int row = 0; row < MAX_SETTINGS_PADS; row++) {
-        NSStackView *padRow = [NSStackView stackViewWithViews:@[_padName[row], _padAssign[row]]];
-        padRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        [rows addObject:@[ [NSTextField labelWithString:(row == 0 ? @"Gamepads" : @"")], padRow ]];
-    }
-    {
-        NSButton *reset = [NSButton buttonWithTitle:@"Reset Controls" target:self action:@selector(resetControls:)];
-        NSButton *open = [NSButton buttonWithTitle:@"Open Controllers" target:self action:@selector(openControllers:)];
-        NSButton *inputHelp = A7800HelpButton(@"prefs/Input");
-        NSStackView *buttons = [NSStackView stackViewWithViews:@[reset, open, inputHelp]];
-        buttons.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        [rows addObject:@[ [NSTextField labelWithString:@""], buttons ]];
-        [rows addObject:@[ [NSTextField labelWithString:@""],
-                           [self note:@"Keys and gamepad buttons are mapped in the Controllers window (F9)."] ]];
-    }
-    [rows addObjectsFromArray:@[
-        @[ [NSTextField labelWithString:@"Volume"], volume ],
-        @[ [self sectionLabel:@"Host"], [self note:@"applied by restarting the session"] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_fujinet" title:@"Enable FujiNet" fallback:1] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"fujinet_external" title:@"Use external FujiNet" fallback:0] ],
-        @[ [NSTextField labelWithString:@"Address:port"], _externalField ],
-        @[ [NSTextField labelWithString:@""], [self note:@"dials another FujiNet instance listening there (its [BOIP] port)"] ],
-        @[ [NSTextField labelWithString:@""], [self checkBoxForKey:"enable_audio" title:@"Audio" fallback:1] ],
-    ]];
-
-    NSGridView *grid = [NSGridView gridViewWithViews:rows];
-    _settingsGrid = grid;
-    grid.rowSpacing = 8;
-    grid.columnSpacing = 12;
-    [grid columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
-
-    NSStackView *root = [NSStackView stackViewWithViews:@[grid]];
-    root.orientation = NSUserInterfaceLayoutOrientationVertical;
-    root.alignment = NSLayoutAttributeLeading;
-    root.edgeInsets = NSEdgeInsetsMake(16, 16, 16, 16);
-
-    _settingsWindow = [[NSWindow alloc]
-        initWithContentRect:NSMakeRect(0, 0, 600, 620)
-                  styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
-                    backing:NSBackingStoreBuffered
-                      defer:NO];
-    _settingsWindow.title = @"Settings";
-    _settingsWindow.releasedWhenClosed = NO;
-    _settingsWindow.delegate = self;
-    {
-        /* the settings over a strip with the Help button */
-        NSButton *helpBtn = A7800HelpButton(@"prefs/Machine");
-        NSStackView *wrap = [NSStackView stackViewWithViews:@[root, helpBtn]];
-        wrap.orientation = NSUserInterfaceLayoutOrientationVertical;
-        wrap.alignment = NSLayoutAttributeLeading;
-        wrap.edgeInsets = NSEdgeInsetsMake(0, 16, 12, 16);
-        _settingsWindow.contentView = wrap;
-        A7800SetHelpContext(_settingsWindow, @"prefs/Machine");
-    }
-    [self fitSettings];
-    [_settingsWindow center];
-
-    _padGeneration = a7800session_gamepad_generation(_session);
-    [self refreshPadList];
-    [self startSettingsTimer];
-    [_settingsWindow makeKeyAndOrderFront:nil];
+    [_settings show];
 }
 
-/* Gamepads coming and going, and what Auto resolves to, while the window is
- * up. The timer goes with the window: reopening starts it again. */
-- (void)startSettingsTimer
+/* The Settings window's Open Controllers and Reset Controls. */
+- (void)controls:(BOOL)open
 {
-    if (_settingsTimer) return;
-    _settingsTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        (void)t;
-        const unsigned gen = a7800session_gamepad_generation(self->_session);
-        if (gen != self->_padGeneration) { self->_padGeneration = gen; [self refreshPadList]; }
-        [self refreshPortTitles];
-    }];
-}
-
-- (void)windowWillClose:(NSNotification *)note
-{
-    if (note.object == _logWindow) {
-        [_logTimer invalidate];
-        _logTimer = nil;
+    if (open) {
+        [A7800ControllersWindow showWithSession:_session];
         return;
     }
-    if (note.object != _settingsWindow) return;
-    [_settingsWindow makeFirstResponder:nil]; /* commit a field edit */
-    [_settingsTimer invalidate];
-    _settingsTimer = nil;
-    if (!_sessionDirty) return;
-    _sessionDirty = NO;
+    [A7800ControllersWindow refresh];
+    [self showToast:@"Default controls restored"];
+}
 
-    a7800session_start_opts o;
+- (void)restartSession
+{
+    if (_terminating) return;
+    a7800session_start_opts opts;
     a7800session_settings_flush(_session);
-    a7800session_default_opts(_session, &o);
+    a7800session_default_opts(_session, &opts);
     a7800session_stop(_session);
-    if (a7800session_start(_session, &o) != 0)
+    if (a7800session_start(_session, &opts) != 0)
         [self alert:@"Could not start" text:[self lastError]];
     [self updateTitle];
 }
 
-- (void)windowDidBecomeKey:(NSNotification *)note
+- (void)windowWillClose:(NSNotification *)note
 {
-    if (note.object == _settingsWindow) [self startSettingsTimer];
+    if (note.object != _logWindow) return;
+    [_logTimer invalidate];
+    _logTimer = nil;
 }
 
 /* ---- FujiNet console log ------------------------------------------------------- */

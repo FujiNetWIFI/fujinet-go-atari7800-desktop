@@ -22,6 +22,10 @@ add_executable(fujinet-go-atari7800-macos MACOSX_BUNDLE
   AppDelegate.m
   DisplayView.m
   KeyForward.m
+  SettingsWindow.m
+  settings/SettingsForm.m
+  settings/SettingsPanes.m
+  settings/SettingsShell.m
   help/HelpWindow.m
   controllers/ControllersWindow.m
   debugger/DebuggerWindow.m
@@ -106,3 +110,21 @@ if(TARGET fujinet-runtime)
     COMMENT "Packing the FujiNet runtime into the bundle"
     VERBATIM)
 endif()
+
+# The Settings window's panes: nothing cut off or overlapping. It leaves a
+# picture of each in settings-pictures, which CI uploads.
+add_executable(settings_test
+  settings_test.m
+  SettingsWindow.m
+  settings/SettingsChecks.m
+  settings/SettingsForm.m
+  settings/SettingsPanes.m
+  settings/SettingsShell.m
+  help/HelpWindow.m
+)
+target_link_libraries(settings_test PRIVATE a7800_session "-framework Cocoa")
+a7800_link_mame(settings_test)     # the rpath to the emulator
+target_include_directories(settings_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(settings_test PRIVATE -Wall -Wextra -fobjc-arc)
+add_test(NAME settings COMMAND settings_test "${CMAKE_BINARY_DIR}/settings-pictures")
+set_tests_properties(settings PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
